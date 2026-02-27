@@ -23,6 +23,23 @@ impl Drop for LockedFileGuardInner {
 #[expect(unused)]
 pub struct LockedFileGuard(Arc<LockedFileGuardInner>);
 
+fn try_lock_if_supported(file: &File) -> crate::Result<()> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(std::fs::TryLockError::Error(e))
+            if e.kind() == std::io::ErrorKind::Unsupported =>
+        {
+            log::warn!("File locking not supported on this platform, skipping");
+            Ok(())
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            log::error!("Failed to acquire database lock");
+            Err(crate::Error::Io(e))
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Err(crate::Error::Locked),
+    }
+}
+
 impl LockedFileGuard {
     pub fn create_new(path: &Path) -> crate::Result<Self> {
         log::debug!("Acquiring database lock at {}", path.display());
@@ -33,13 +50,7 @@ impl LockedFileGuard {
             e => e?,
         };
 
-        file.try_lock().map_err(|e| match e {
-            std::fs::TryLockError::Error(e) => {
-                log::error!("Failed to acquire database lock - if this is expected, you can try opening again (maybe wait a little)");
-                crate::Error::Io(e)
-            }
-            std::fs::TryLockError::WouldBlock => crate::Error::Locked,
-        })?;
+        try_lock_if_supported(&file)?;
 
         Ok(Self(Arc::new(LockedFileGuardInner(file))))
     }
@@ -52,22 +63,12 @@ impl LockedFileGuard {
         let file = File::open(path)?;
 
         for i in 1..=RETRIES {
-            if let Err(e) = file.try_lock() {
-                match e {
-                    std::fs::TryLockError::Error(e) => {
-                        log::error!("Failed to acquire database lock - if this is expected, you can try opening again (maybe wait a little)");
-                        return Err(crate::Error::Io(e));
-                    }
-                    std::fs::TryLockError::WouldBlock => {
-                        if i == RETRIES {
-                            return Err(crate::Error::Locked);
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                    }
+            match try_lock_if_supported(&file) {
+                Ok(()) => break,
+                Err(crate::Error::Locked) if i < RETRIES => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
                 }
-            } else {
-                // Success
-                break;
+                Err(e) => return Err(e),
             }
         }
 
